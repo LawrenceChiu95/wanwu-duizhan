@@ -50,7 +50,8 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     const code = data?.error?.code ?? (res.status === 401 ? 'pass' : [404, 405, 501].includes(res.status) ? 'no-backend' : 'server');
     if (code === 'session' && bySession) lost = true;
     // A quota error says which allowance ran out (generation or recognition) and whose (this browser's or everyone's).
-    return new ShootError(code, {activeJobId: data?.activeJobId ?? null, kind: data?.error?.kind ?? null, scope: data?.error?.scope ?? null});
+    // status: a 4xx is the backend (or what stands in front of it) saying no; a 5xx may be gone in a moment (Elara 03225f3c).
+    return new ShootError(code, {status: res.status, activeJobId: data?.activeJobId ?? null, kind: data?.error?.kind ?? null, scope: data?.error?.scope ?? null});
   };
   // This page's token; the first call that needs one asks for it, and calls at the same moment share that request.
   function session() {
