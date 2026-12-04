@@ -42,7 +42,11 @@ export const newClientKey = () => crypto.randomUUID?.() ?? `${Date.now().toStrin
 
 const SESSION_KEY = 'wanwu-shoot-session';
 
-function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
+// A first POST /session that hasn't come back in this long is cancelled, so the calls waiting on it fail and the next
+// asks afresh: one hung request mustn't hold every later ask and photo (Sol e8a8aa5b, Elara b6027b04).
+const SESSION_WAIT = 20000;
+
+function realApi(base = '/api/shoot', {session: bySession = false, sessionWait = SESSION_WAIT} = {}) {
   // lost: the backend said 401 session; unkept: this browser wouldn't keep a token.
   let token = null, starting = null, lost = false, unkept = false;
   if (bySession) try { token = localStorage.getItem(SESSION_KEY); } catch { /* no storage here: asked for below */ }
@@ -59,9 +63,13 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     if (unkept) return Promise.reject(new ShootError('storage'));
     if (token) return Promise.resolve(token);
     starting ??= (async () => {
-      let res;
-      try { res = await fetch(base + '/session', {method: 'POST'}); } catch { throw new ShootError('offline'); }
-      const data = await res.json().catch(() => null);
+      const ctl = new AbortController(), end = setTimeout(() => ctl.abort(), sessionWait);
+      let res, data;
+      try {
+        try { res = await fetch(base + '/session', {method: 'POST', signal: ctl.signal}); } catch { throw new ShootError('offline'); }
+        data = await res.json().catch(() => null);
+        if (ctl.signal.aborted) throw new ShootError('offline');
+      } finally { clearTimeout(end); }
       if (!res.ok) throw failed(res, data);
       if (typeof data?.token !== 'string' || !data.token) throw new ShootError('server');
       let kept = null;
@@ -153,8 +161,8 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
 }
 
 /** The backend for this page, or null when 拍一件 is not on yet. */
-export async function shootApi(q, judge = false) {
+export async function shootApi(q, judge = false, {sessionWait} = {}) {
   if (q.get('shoot') === 'fake') return (await import('./shoot-fake.js')).fakeApi(q);
-  if (q.get('shoot') === 'real' || (judge && q.get('shoot') !== 'off')) return realApi('/api/shoot', {session: judge});
+  if (q.get('shoot') === 'real' || (judge && q.get('shoot') !== 'off')) return realApi('/api/shoot', {session: judge, sessionWait});
   return null;
 }

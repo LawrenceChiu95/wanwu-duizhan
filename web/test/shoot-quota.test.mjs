@@ -114,3 +114,30 @@ test('cancelled while still getting the token, nothing is sent', async () => {
   assert.deepEqual(await asked, {unknown: true, failed: true});
   assert.equal(asks, 0);
 });
+
+test('a hung first session is cancelled, and the next ask gets one and goes on', async () => {
+  kept.clear();
+  const sessions = [];
+  let net = 'hung';
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).endsWith('/session')) {
+      sessions.push(init.signal);
+      if (net === 'hung') return new Promise((_, no) => init.signal?.addEventListener('abort', () => no(new DOMException('aborted', 'AbortError')), {once: true}));
+      return reply(200, {token: 'tok-B'});
+    }
+    assert.equal(init.headers['X-Shoot-Session'], 'tok-B');
+    return reply(200, String(url).endsWith('/jobs') ? {job: {id: 'j1'}} : QUOTA);
+  };
+  const api = await shootApi(new URLSearchParams(), true, {sessionWait: 50});
+  // Two at once share the one hung session; its own timeout ends both, not just the ask that gave up.
+  const [first, send] = await Promise.allSettled([readQuota(api, true, 60000, {giveUp: 60000}), api.create(new Blob(['x']), 'k1')]);
+  assert.deepEqual(first.value, {unknown: true, failed: true});
+  assert.equal(send.reason.code, 'offline');
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].aborted, true);
+  net = 'up';
+  assert.equal((await readQuota(api, true, 60000, {giveUp: 60000})).remaining, 10);
+  assert.equal((await api.create(new Blob(['x']), 'k1')).id, 'j1');
+  assert.equal(sessions.length, 2);
+  assert.equal(kept.get('wanwu-shoot-session'), 'tok-B');
+});
