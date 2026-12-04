@@ -67,27 +67,39 @@ for (const code of SERVICE) SAY[code] = '认物这一步出了故障，不是照
 const QUOTA_SAY = {'generation-browser': SAY.quota, 'generation-global': '今天大家的生成名额都用完了，明天再来',
   'recognition-browser': '今天的认物名额用完了，明天再来', 'recognition-global': '今天大家的认物名额都用完了，明天再来', budget: SAY.budget, session: SAY.session};
 const quotaKey = (kind, scope) => QUOTA_SAY[`${kind}-${scope}`] ? `${kind}-${scope}` : 'generation-browser';
-const QUOTA_WAIT = 3000; // ms the 评委版 waits for /quota before taking 拍一件 as off for now
+const QUOTA_WAIT = 3000; // ms the 评委版's first screen waits for /quota (main.js) before going on without it
+// 评委版 (Elara 797eae6f, b6027b04): an ask that hasn't come back in this long is cancelled, the first screen's too; one
+// that hasn't come back after LET_IN (or failed outright) lets the player take a photo all the same, the backend checking
+// session and allowances when it is sent. Asked again quietly meanwhile, each wait twice the last up to the most, at most
+// QUOTA_TRIES times till 拍一件 is opened again.
+const QUOTA_GIVE_UP = 20000, LET_IN = 10000, QUOTA_RETRY = [2000, 15000], QUOTA_TRIES = 6;
+// What the backend, whatever stands in front of it, or this browser says outright: no photo now. 暂时不能拍 is only
+// ever these: the budget (a 503 of the backend's own), a browser that won't keep the token, and any 4xx, a gateway's 403
+// with 拍照 off there included (Elara 797eae6f, 03225f3c). A timeout, another 5xx or the network is not knowing.
+const saysNo = e => ['budget', 'storage'].includes(e.code) || (e.status >= 400 && e.status < 500);
 
 /**
  * Today's allowances as /quota gives them; {out} when asking was itself turned down for quota (429), {lost} when the
- * backend no longer knows this page's token (401 session). The 评委版 (strict) takes everything else (no answer in
- * time, a gateway's 502/503/504, the budget, no backend here, a browser that won't keep the token) as {down}:
- * 暂时不能拍, and the characters already there are the way on (Sol 5a01f773, Elara edd90212). Elsewhere that stays
- * unknown (null).
+ * backend no longer knows this page's token (401 session), {down} when it says no photo can be taken now (saysNo):
+ * 暂时不能拍, and the characters already there are the way on (Sol 5a01f773, Elara edd90212). The 评委版 (strict)
+ * takes no answer in time, a 5xx of a gateway's or the network as {unknown}, which says nothing about whether a photo
+ * could be taken (Elara 797eae6f: a slow network isn't 暂时不能拍); failed when it came back as a failure or was
+ * cancelled, late with the ask still running past wait (pending, its answer when it comes; cancel stops it). The 评委版's
+ * ask is cancelled after giveUp, or when signal says so. Elsewhere that stays unknown (null).
  */
-export async function readQuota(api, strict = false, wait = QUOTA_WAIT) {
-  let timer = 0, slow = false;
-  const late = strict && new Promise((_, no) => { timer = setTimeout(() => { slow = true; no(new ShootError('offline')); }, wait); });
-  try {
-    return await (strict ? Promise.race([api.quota(), late]) : api.quota());
-  } catch (e) {
-    // late: no answer yet, which says nothing about whether a photo could be taken (the page may go on asking).
-    return e.code === 'quota' ? {out: quotaKey(e.kind, e.scope)} : e.code === 'session' ? {lost: true} : strict ? {down: true, late: slow} : null;
-  } finally { clearTimeout(timer); }
+export async function readQuota(api, strict = false, wait = QUOTA_WAIT, {giveUp = QUOTA_GIVE_UP, signal} = {}) {
+  const ctl = new AbortController(), cancel = () => ctl.abort();
+  if (signal?.aborted) cancel(); else signal?.addEventListener('abort', cancel, {once: true});
+  const end = strict ? setTimeout(cancel, giveUp) : 0;
+  const asked = api.quota(ctl.signal).catch(e => e.code === 'quota' ? {out: quotaKey(e.kind, e.scope)} : e.code === 'session' ? {lost: true}
+    : !strict ? null : saysNo(e) ? {down: true} : {unknown: true, failed: true}).finally(() => clearTimeout(end));
+  if (!strict || wait >= giveUp) return asked;
+  let timer = 0;
+  const late = new Promise(ok => { timer = setTimeout(() => ok({unknown: true, late: true, pending: asked, cancel}), wait); });
+  try { return await Promise.race([asked, late]); } finally { clearTimeout(timer); }
 }
 /** What /quota said lets a new photo be taken now (the 评委版 skips the items as it opens otherwise, Elara c1bc2dac). */
-export const shootOpen = quota => Boolean(quota) && !quota.down && !quota.lost && !quota.out && quota.budget?.available !== false
+export const shootOpen = quota => Boolean(quota) && !quota.unknown && !quota.down && !quota.lost && !quota.out && quota.budget?.available !== false
   && ![quota.remaining, quota.global?.remaining, quota.recognition?.remaining, quota.global?.recognition?.remaining].includes(0);
 const QUEUE_LONG = 3 * 60; // seconds waiting in line before it says there are a lot of people
 // The page and its backend don't match: asking again won't help, so polling stops until 拍一件 is opened again (task #62).
@@ -169,6 +181,11 @@ export function mountShoot(ctx) {
   let quotaErr = 'generation-browser'; // which allowance the last quota error was about
   // Errors running: polls that got a server error, item fetches that failed after 好了, sends that got a server error.
   let pollFails = 0, itemFails = 0, sendFails = 0, lastSend = null, quotaStale = false, quotaAsk = 0;
+  // 评委版: the ask still out (its number, and how to cancel it), quiet asks again so far, and since when 拍照 has waited
+  // on one (Elara 797eae6f). One ask at a time: a new one cancels the last (Sol 18a2b2be).
+  let quotaFlight = 0, quotaCancel = null, quotaTries = 0, quotaTimer = 0, waitFrom = null;
+  const fly = (cancel = null) => { quotaCancel?.(); quotaCancel = cancel; return (quotaFlight = ++quotaAsk); };
+  const askOne = () => { const ctl = new AbortController(); return {n: fly(() => ctl.abort()), signal: ctl.signal}; };
   // One clientKey per paid action on a job (再提交, 重新生成), reused whenever that request is sent again; kept with the
   // job, so it survives the 角色库 and a reload (PR #57 B1, Elara a14738e8).
   const keyFor = kind => { const ks = stored.keys ??= {}; ks[kind + ':' + job.id] ??= newClientKey(); keep(); return ks[kind + ':' + job.id]; };
@@ -269,22 +286,53 @@ export function mountShoot(ctx) {
   }
   // Every ask, and every count set here, takes a number; an answer counts only if nothing came after it, so an ask
   // from before a send that arrives late can't put back the old count (Sol f3006c38).
-  async function loadQuota() {
+  // reuse: 拍一件 opened again, or asked again quietly, while an ask is still out: its answer will do.
+  async function loadQuota(reuse = false) {
     if (quota?.lost) return;
-    const n = ++quotaAsk, q = await readQuota(api, ctx.strict);
+    if (reuse && quotaFlight && quotaFlight === quotaAsk) return;
+    const {n, signal} = askOne();
+    settle(n, await readQuota(api, ctx.strict, QUOTA_GIVE_UP, {signal}));
+  }
+  // 评委版 (Elara 797eae6f, b6027b04): no answer, or a failed ask, doesn't keep what an older one said, a count or a
+  // no: nothing is known now, so nothing is counted on top and 拍照 goes by holding(); asked again quietly while 拍一件 is
+  // open. The answer that comes is shown at once, the panel and the count on top.
+  function settle(n, q) {
+    if (quotaFlight === n) { quotaFlight = 0; quotaCancel = null; }
     if (n !== quotaAsk) return;
-    quota = q; if (!quota?.down) quotaStale = false; paintQuota();
+    if (q?.unknown) {
+      if (q.failed) waitFrom = -Infinity;
+      quota = q; quotaStale = false;
+      askAgain();
+    } else {
+      quota = q; quotaStale = false; quotaTries = 0; clearTimeout(quotaTimer);
+    }
+    paintQuota(); sync();
+  }
+  function askAgain() {
+    clearTimeout(quotaTimer);
+    if (!ctx.strict || el.view.hidden) return;
+    if (quotaTries >= QUOTA_TRIES) return;
+    const wait = Math.min(QUOTA_RETRY[1], QUOTA_RETRY[0] * 2 ** quotaTries++);
+    quotaTimer = setTimeout(() => { if (!el.view.hidden && (unknown() || quotaStale)) loadQuota(true); }, wait);
   }
   // A send that didn't go through (someone else took the last photo, the network, the backend): the count read before
-  // it may be wrong now, so it goes at once and is asked again; only an answer replaces it, a failed ask leaves the
-  // state as it was (Sol 9e197ca4, Elara c8dc6ca0).
+  // it may be wrong now, so it goes at once and is asked again (Sol 9e197ca4, Elara c8dc6ca0). In the 评委版 a failed
+  // ask is settled like any other: nothing known, asked again quietly (Elara b6027b04).
   async function recheckQuota() {
     if (quota?.lost) return;
     quotaStale = true; paintQuota();
-    const n = ++quotaAsk, q = await readQuota(api, ctx.strict);
-    if (n !== quotaAsk) return;
-    if (q && !q.down && !q.lost) { quota = q; quotaStale = false; }
-    paintQuota();
+    const {n, signal} = askOne(), q = await readQuota(api, ctx.strict, QUOTA_GIVE_UP, {signal});
+    // The normal build's failed ask (null), and a lost token (the send says so itself), leave the state as it was.
+    if (q && !q.lost) settle(n, q); else if (quotaFlight === n) { quotaFlight = 0; quotaCancel = null; }
+  }
+  // 评委版 with nothing back from /quota: what a photo could take isn't known, which isn't 暂时不能拍 (Elara 797eae6f).
+  const unknown = () => ctx.strict && (!quota || Boolean(quota.unknown));
+  // …so 拍照 says 在准备 a moment, then lets the player in all the same, at once if the ask failed outright; the backend
+  // checks the session and today's allowances when the photo is sent.
+  function holding() {
+    if (!unknown()) { waitFrom = null; return false; }
+    waitFrom ??= performance.now();
+    return performance.now() - waitFrom < LET_IN;
   }
   // An allowance used up today, as a QUOTA_SAY key: a new photo needs a generation and a 认物 left.
   function quotaOut() {
@@ -303,7 +351,7 @@ export function mountShoot(ctx) {
   function screen() { return startError ? 'err:' + startError : under(); }
   // The screen the job itself calls for, under any error.
   function under() {
-    if (!stored) return pending ? 'confirm' : quotaOut() ? 'out:' + quotaOut() : 'pick';
+    if (!stored) return pending ? 'confirm' : quotaOut() ? 'out:' + quotaOut() : holding() ? 'pick:wait' : 'pick';
     if (!job) return 'wait';
     if (ahead() && job.status === 'recognizing') return 'qrecog';
     if (missed(job)) return choosing === job.id || pick?.id === job.id ? 'choose' : 'missed';
@@ -379,10 +427,13 @@ export function mountShoot(ctx) {
     let html = '';
     // The big frame is a tap target too, the same as the button under it (远夏 865a85a3, Elara 14b23d0e: many tap it first).
     if (kind === 'pick') {
-      html = `<div class="sframe pick" data-act="camera" role="button" tabindex="0" aria-label="拍照"><span class="sview">${ICON.camera}<b>拍一件身边的东西</b><small>一次拍一样，让它占满画面</small></span></div>
+      // pick:wait, the 评委版 still asking /quota: the same screen, its buttons 在准备 (Elara 797eae6f).
+      const wait = code === 'wait';
+      html = `<div class="sframe pick"${wait ? '' : ' data-act="camera" role="button" tabindex="0" aria-label="拍照"'}><span class="sview">${ICON.camera}<b>拍一件身边的东西</b><small>一次拍一样，让它占满画面</small></span></div>
         ${api.kind === 'fake' && !api.named ? `<div class="ssix"><span>拍什么都行，会按最像的一类算攻守</span><div>${Object.values(CAT).map(c => `<i>${c}</i>`).join('')}</div></div>`
           : '<div class="ssix"><span>挑件狠的：铁的、实木的耐撞，长的够得远，瓷的挨撞会崩片</span></div>'}${SAMPLE}
-        ${foot(ghost('album', '从相册选', ICON.album), go('camera', '拍照'))}`;
+        ${wait ? foot(`<button type="button" class="sghost" disabled>${ICON.album}<span>从相册选</span></button>`, `<button type="button" class="go" disabled><span>在准备…</span></button>`)
+          : foot(ghost('album', '从相册选', ICON.album), go('camera', '拍照'))}`;
     } else if (kind === 'out') {
       // Used up for today: 拍照 greyed, and the way on is a game with the characters already there (Elara 6dee70f7).
       const [line, after] = QUOTA_SAY[code].split('，');
@@ -659,7 +710,8 @@ export function mountShoot(ctx) {
   // Back to taking a photo; a retake has just given its generation back, so today's count is asked again.
   function fresh() { letGo(); retakeSay = ''; retaking = false; lateAt = -Infinity; startError = null; pending = null; job = null; stored = null; busyNote = ''; lastSend = null; sendFails = 0; keep(); sync(); loadQuota(); }
   async function ask() {
-    await loadQuota();
+    // Asked again before saying how many are left, but not waited on longer than the first screen waits.
+    await Promise.race([loadQuota(), new Promise(ok => setTimeout(ok, QUOTA_WAIT))]);
     el.askText.textContent = `会多算一次${quota?.remaining != null ? `（今天还剩 ${quota.remaining} 次）` : ''}，用同一张照片和同一个认物结果重新做一件。`;
     el.ask.hidden = false;
     return new Promise(res => { el.askYes.onclick = () => { el.ask.hidden = true; res(true); }; el.askNo.onclick = () => { el.ask.hidden = true; res(false); }; });
@@ -750,8 +802,10 @@ export function mountShoot(ctx) {
     if (fresh && startError) { if (startError === 'quota' || startError === 'budget') pending = null; startError = null; sendFails = 0; }
     shown = '';
     el.view.hidden = false;
+    // 在准备 counts from now, however long the page has been asking already.
+    waitFrom = null; quotaTries = 0;
     paintQuota();
-    loadQuota();
+    loadQuota(true);
     sync();
     clearInterval(ticker);
     ticker = setInterval(() => {
@@ -762,8 +816,10 @@ export function mountShoot(ctx) {
     }, 250);
     poll();
   }
-  function close() { el.view.hidden = true; el.ask.hidden = true; clearInterval(ticker); sync(); }
+  function close() { el.view.hidden = true; el.ask.hidden = true; clearInterval(ticker); clearTimeout(quotaTimer); sync(); }
   el.back.onclick = close;
+  // The first screen's ask, still out (main.js gave up waiting on it): its answer counts when it comes.
+  if (quota?.pending) { const n = fly(quota.cancel); quota.pending.then(a => settle(n, a)); }
   if (stored) poll();
   return {
     open, close, paintTag,

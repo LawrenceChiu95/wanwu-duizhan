@@ -42,7 +42,11 @@ export const newClientKey = () => crypto.randomUUID?.() ?? `${Date.now().toStrin
 
 const SESSION_KEY = 'wanwu-shoot-session';
 
-function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
+// A first POST /session that hasn't come back in this long is cancelled, so the calls waiting on it fail and the next
+// asks afresh: one hung request mustn't hold every later ask and photo (Sol e8a8aa5b, Elara b6027b04).
+const SESSION_WAIT = 20000;
+
+function realApi(base = '/api/shoot', {session: bySession = false, sessionWait = SESSION_WAIT} = {}) {
   // lost: the backend said 401 session; unkept: this browser wouldn't keep a token.
   let token = null, starting = null, lost = false, unkept = false;
   if (bySession) try { token = localStorage.getItem(SESSION_KEY); } catch { /* no storage here: asked for below */ }
@@ -50,7 +54,8 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     const code = data?.error?.code ?? (res.status === 401 ? 'pass' : [404, 405, 501].includes(res.status) ? 'no-backend' : 'server');
     if (code === 'session' && bySession) lost = true;
     // A quota error says which allowance ran out (generation or recognition) and whose (this browser's or everyone's).
-    return new ShootError(code, {activeJobId: data?.activeJobId ?? null, kind: data?.error?.kind ?? null, scope: data?.error?.scope ?? null});
+    // status: a 4xx is the backend (or what stands in front of it) saying no; a 5xx may be gone in a moment (Elara 03225f3c).
+    return new ShootError(code, {status: res.status, activeJobId: data?.activeJobId ?? null, kind: data?.error?.kind ?? null, scope: data?.error?.scope ?? null});
   };
   // This page's token; the first call that needs one asks for it, and calls at the same moment share that request.
   function session() {
@@ -58,9 +63,13 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     if (unkept) return Promise.reject(new ShootError('storage'));
     if (token) return Promise.resolve(token);
     starting ??= (async () => {
-      let res;
-      try { res = await fetch(base + '/session', {method: 'POST'}); } catch { throw new ShootError('offline'); }
-      const data = await res.json().catch(() => null);
+      const ctl = new AbortController(), end = setTimeout(() => ctl.abort(), sessionWait);
+      let res, data;
+      try {
+        try { res = await fetch(base + '/session', {method: 'POST', signal: ctl.signal}); } catch { throw new ShootError('offline'); }
+        data = await res.json().catch(() => null);
+        if (ctl.signal.aborted) throw new ShootError('offline');
+      } finally { clearTimeout(end); }
       if (!res.ok) throw failed(res, data);
       if (typeof data?.token !== 'string' || !data.token) throw new ShootError('server');
       let kept = null;
@@ -71,11 +80,15 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     return starting;
   }
   const auth = async () => bySession ? {'X-Shoot-Session': await session()} : {};
-  const call = async (method, path, body) => {
-    const who = await auth();
+  // signal: an ask the page gave up on stops here, whether it was still waiting on the token or on the answer (Sol 18a2b2be).
+  const call = async (method, path, body, signal) => {
+    const who = await (signal ? Promise.race([auth(), new Promise((_, no) => {
+      const stop = () => no(new ShootError('offline'));
+      if (signal.aborted) stop(); else signal.addEventListener('abort', stop, {once: true});
+    })]) : auth());
     let res;
     try {
-      res = await fetch(base + path, {method, body: body instanceof FormData ? body : body && JSON.stringify(body),
+      res = await fetch(base + path, {method, signal, body: body instanceof FormData ? body : body && JSON.stringify(body),
         // X-Shoot-Category 2: this page knows recognition-missed (Sol 9fc357dd); a page from before it sends 1 or nothing
         // and gets a failure it can retake from.
         headers: {'X-Shoot-Pass': getPass(), 'X-Shoot-Category': '2', ...who, ...(body && !(body instanceof FormData) ? {'Content-Type': 'application/json'} : {})}});
@@ -131,7 +144,7 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     // 认物 made nothing of it (recognition-missed, Elara a68613bb): the player's pick of the six starts it; Sol 9fc357dd.
     category: async (id, category) => (await call('POST', `/jobs/${encodeURIComponent(id)}/category`, {category})).job,
     regenerate: async (id, clientKey) => (await call('POST', `/jobs/${encodeURIComponent(id)}/regenerate`, {confirm: true, clientKey})).job,
-    quota: () => call('GET', '/quota'),
+    quota: signal => call('GET', '/quota', null, signal),
     // The player chose to start again after 401 session: forget the old token; the next call asks for a new one.
     renew() {
       lost = false; token = null; files.clear();
@@ -148,8 +161,8 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
 }
 
 /** The backend for this page, or null when 拍一件 is not on yet. */
-export async function shootApi(q, judge = false) {
+export async function shootApi(q, judge = false, {sessionWait} = {}) {
   if (q.get('shoot') === 'fake') return (await import('./shoot-fake.js')).fakeApi(q);
-  if (q.get('shoot') === 'real' || (judge && q.get('shoot') !== 'off')) return realApi('/api/shoot', {session: judge});
+  if (q.get('shoot') === 'real' || (judge && q.get('shoot') !== 'off')) return realApi('/api/shoot', {session: judge, sessionWait});
   return null;
 }
