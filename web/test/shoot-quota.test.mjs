@@ -65,3 +65,52 @@ test('the normal build reads as it did', async () => {
   globalThis.fetch = async () => reply(429, {error: {code: 'quota', kind: 'generation', scope: 'browser'}});
   assert.deepEqual(await readQuota(api), {out: 'generation-browser'});
 });
+
+// A /quota that never answers, as a hung tunnel: only the page cancelling it ends it (Sol 18a2b2be, Elara b6027b04).
+const hung = (seen) => async (url, init = {}) => {
+  if (String(url).endsWith('/session')) return reply(200, {token: 'tok-A'});
+  seen.push(init.signal);
+  return new Promise((_, no) => init.signal?.addEventListener('abort', () => no(new DOMException('aborted', 'AbortError')), {once: true}));
+};
+
+test('a hung ask is cancelled after giveUp and reads as failed', async () => {
+  kept.clear();
+  const seen = [];
+  globalThis.fetch = hung(seen);
+  const api = await shootApi(new URLSearchParams(), true);
+  const q = await readQuota(api, true, 20, {giveUp: 80});
+  assert.equal(q.late, true);
+  assert.deepEqual(await q.pending, {unknown: true, failed: true});
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].aborted, true);
+});
+
+test('the page cancelling an ask stops it at once, the late one too', async () => {
+  kept.clear();
+  const seen = [];
+  globalThis.fetch = hung(seen);
+  const api = await shootApi(new URLSearchParams(), true);
+  const ctl = new AbortController();
+  const asked = readQuota(api, true, 60000, {giveUp: 60000, signal: ctl.signal});
+  await wait(10);
+  ctl.abort();
+  assert.deepEqual(await asked, {unknown: true, failed: true});
+  assert.equal(seen[0].aborted, true);
+  const late = await readQuota(api, true, 10, {giveUp: 60000});
+  late.cancel();
+  assert.deepEqual(await late.pending, {unknown: true, failed: true});
+  assert.equal(seen[1].aborted, true);
+});
+
+test('cancelled while still getting the token, nothing is sent', async () => {
+  kept.clear();
+  let asks = 0;
+  globalThis.fetch = async (url, init = {}) => String(url).endsWith('/session') ? new Promise(() => {}) : (asks++, reply(200, QUOTA));
+  const api = await shootApi(new URLSearchParams(), true);
+  const ctl = new AbortController();
+  const asked = readQuota(api, true, 60000, {giveUp: 60000, signal: ctl.signal});
+  await wait(10);
+  ctl.abort();
+  assert.deepEqual(await asked, {unknown: true, failed: true});
+  assert.equal(asks, 0);
+});

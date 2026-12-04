@@ -72,11 +72,15 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     return starting;
   }
   const auth = async () => bySession ? {'X-Shoot-Session': await session()} : {};
-  const call = async (method, path, body) => {
-    const who = await auth();
+  // signal: an ask the page gave up on stops here, whether it was still waiting on the token or on the answer (Sol 18a2b2be).
+  const call = async (method, path, body, signal) => {
+    const who = await (signal ? Promise.race([auth(), new Promise((_, no) => {
+      const stop = () => no(new ShootError('offline'));
+      if (signal.aborted) stop(); else signal.addEventListener('abort', stop, {once: true});
+    })]) : auth());
     let res;
     try {
-      res = await fetch(base + path, {method, body: body instanceof FormData ? body : body && JSON.stringify(body),
+      res = await fetch(base + path, {method, signal, body: body instanceof FormData ? body : body && JSON.stringify(body),
         // X-Shoot-Category 2: this page knows recognition-missed (Sol 9fc357dd); a page from before it sends 1 or nothing
         // and gets a failure it can retake from.
         headers: {'X-Shoot-Pass': getPass(), 'X-Shoot-Category': '2', ...who, ...(body && !(body instanceof FormData) ? {'Content-Type': 'application/json'} : {})}});
@@ -132,7 +136,7 @@ function realApi(base = '/api/shoot', {session: bySession = false} = {}) {
     // 认物 made nothing of it (recognition-missed, Elara a68613bb): the player's pick of the six starts it; Sol 9fc357dd.
     category: async (id, category) => (await call('POST', `/jobs/${encodeURIComponent(id)}/category`, {category})).job,
     regenerate: async (id, clientKey) => (await call('POST', `/jobs/${encodeURIComponent(id)}/regenerate`, {confirm: true, clientKey})).job,
-    quota: () => call('GET', '/quota'),
+    quota: signal => call('GET', '/quota', null, signal),
     // The player chose to start again after 401 session: forget the old token; the next call asks for a new one.
     renew() {
       lost = false; token = null; files.clear();
